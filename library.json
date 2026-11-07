@@ -1,9 +1,21 @@
 {
   "name": "PuzzleBus",
-  "version": "0.1.0",
-  "description": "Polling protocol and I2C adapters for puzzle modules and a game master.",
-  "keywords": ["i2c", "puzzle", "protocol"],
-  "frameworks": ["arduino"],
-  "platforms": ["atmelavr", "espressif32"],
-  "build": { "includeDir": "src", "srcDir": "src" }
+  "version": "0.2.1",
+  "description": "Puzzle protocol with native ATmega328P TWI and ESP-IDF I2C.",
+  "keywords": [
+    "i2c",
+    "twi",
+    "puzzle",
+    "protocol"
+  ],
+  "platforms": [
+    "atmelavr",
+    "espressif32",
+    "native"
+  ],
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src",
+    "extraScript": "platformio_build.py"
+  }
 }

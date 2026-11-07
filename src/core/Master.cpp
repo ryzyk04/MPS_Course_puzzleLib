@@ -90,7 +90,8 @@ bool PuzzleMaster::start(uint8_t address, const RoundConfig &round)
 
     // Номер не должен идти назад ни относительно ведомой, ни относительно
     // уже поставленного в ожидание раунда. Reset очищает это ограничение.
-    if (round.id < slot->module.status.round.id || round.id < slot->tracked.id) {
+    if (round.id < slot->module.status.round.id || round.id < slot->tracked.id ||
+        round.id < slot->requested.id) {
         return false;
     }
 
@@ -104,20 +105,29 @@ bool PuzzleMaster::start(uint8_t address, const RoundConfig &round)
         return false;
     }
 
-    if (slot->pending &&
-        slot->command.operation == Operation::Generate &&
-        round.id == slot->command.status.round.id &&
-        !sameRound(round, slot->command.status.round)) {
+    if (round.id == slot->requested.id && !sameRound(round, slot->requested)) {
         return false;
     }
 
-    // Повтор start() того же раунда сохраняет историю уже выданных событий.
-    if (round.id != slot->tracked.id) {
-        slot->tracked = round;
-        slot->small = 0;
-        slot->big = 0;
-        slot->completed = false;
-        slot->countersDecreased = false;
+    const bool awaitingObservation = slot->requested.id && slot->requestedAttempted &&
+        !sameRound(slot->module.status.round, slot->requested);
+
+    // Не вытесняем уже отправленный запуск, пока его исход неизвестен.
+    // Приложение повторит новый start() после очередного ответа.
+    if (awaitingObservation && !sameRound(round, slot->requested)) {
+        return false;
+    }
+
+    if (slot->pending && slot->command.operation == Operation::Generate &&
+        sameRound(round, slot->command.status.round)) {
+        return true;
+    }
+
+    // Пока новая команда в пути, продолжаем учитывать действующую игру.
+    slot->requested = round;
+    slot->requestedAttempted = awaitingObservation;
+    if (sameRound(round, slot->module.status.round)) {
+        trackRound(*slot, round);
     }
 
     slot->command = Frame();
@@ -125,6 +135,8 @@ bool PuzzleMaster::start(uint8_t address, const RoundConfig &round)
     slot->command.status.type = slot->module.status.type;
     slot->command.status.round = round;
     slot->pending = true;
+    slot->attempted = awaitingObservation;
+    slot->afterGenerate = Operation::Status;
 
     return true;
 }
@@ -137,19 +149,41 @@ bool PuzzleMaster::stop(uint8_t address)
         return false;
     }
 
-    const uint64_t round = slot->tracked.id
-        ? slot->tracked.id
-        : slot->module.status.round.id;
+    if (slot->requested.id && slot->requestedAttempted &&
+        !sameRound(slot->module.status.round, slot->requested)) {
+        // cancelCommand() прекращает повторы, но запись уже могла дойти.
+        slot->command = Frame();
+        slot->command.operation = Operation::Generate;
+        slot->command.status.type = slot->module.status.type;
+        slot->command.status.round = slot->requested;
+        slot->pending = true;
+        slot->afterGenerate = Operation::Stop;
+        return true;
+    }
 
+    if (slot->pending && slot->command.operation == Operation::Generate) {
+        if (slot->attempted) {
+            // Запись могла дойти даже при ошибке транспорта. Сначала наблюдаем
+            // этот раунд, затем останавливаем именно его.
+            slot->afterGenerate = Operation::Stop;
+            return true;
+        }
+
+        // Неотправленный запуск отменяется без изменения текущей игры.
+        slot->pending = false;
+        slot->requested = RoundConfig();
+        slot->requestedAttempted = false;
+        if (slot->module.status.round.id == 0) {
+            return true;
+        }
+    }
+
+    const uint64_t round = slot->module.status.round.id;
     if (!round) {
         return false;
     }
 
-    slot->command = Frame();
-    slot->command.operation = Operation::Stop;
-    slot->command.status.type = slot->module.status.type;
-    slot->command.status.round.id = round;
-    slot->pending = true;
+    queueStop(*slot, round);
 
     return true;
 }
@@ -162,10 +196,24 @@ bool PuzzleMaster::reset(uint8_t address)
         return false;
     }
 
-    slot->command = Frame();
-    slot->command.operation = Operation::Reset;
-    slot->command.status.type = slot->module.status.type;
-    slot->pending = true;
+    if (slot->requested.id && slot->requestedAttempted &&
+        !sameRound(slot->module.status.round, slot->requested)) {
+        slot->command = Frame();
+        slot->command.operation = Operation::Generate;
+        slot->command.status.type = slot->module.status.type;
+        slot->command.status.round = slot->requested;
+        slot->pending = true;
+        slot->afterGenerate = Operation::Reset;
+        return true;
+    }
+
+    if (slot->pending && slot->command.operation == Operation::Generate &&
+        slot->attempted) {
+        slot->afterGenerate = Operation::Reset;
+        return true;
+    }
+
+    queueReset(*slot);
 
     return true;
 }
@@ -181,7 +229,13 @@ void PuzzleMaster::cancelCommand(uint8_t address)
     Slot *slot = find(address);
 
     if (slot) {
+        if (slot->pending && slot->command.operation == Operation::Generate &&
+            !slot->attempted) {
+            slot->requested = RoundConfig();
+            slot->requestedAttempted = false;
+        }
         slot->pending = false;
+        slot->afterGenerate = Operation::Status;
     }
 }
 
@@ -218,6 +272,10 @@ void PuzzleMaster::poll(Slot &slot)
     // Даже после ошибки записи читаем состояние: предыдущая попытка могла дойти.
     if (slot.pending && slot.module.online &&
         encode(slot.command, packet, sizeof(packet))) {
+        slot.attempted = true;
+        if (slot.command.operation == Operation::Generate) {
+            slot.requestedAttempted = true;
+        }
         transport_.write(slot.module.address, packet, sizeof(packet));
     }
 
@@ -275,6 +333,11 @@ void PuzzleMaster::accept(Slot &slot, const Status &status)
         emit(EventKind::Online, slot);
     }
 
+    if (slot.requested.id && sameRound(status.round, slot.requested)) {
+        slot.requestedAttempted = false;
+        trackRound(slot, status.round);
+    }
+
     confirmCommand(slot, status);
     processGameStatus(slot, previous, hadStatus);
 
@@ -283,11 +346,53 @@ void PuzzleMaster::accept(Slot &slot, const Status &status)
 
 void PuzzleMaster::clearTracking(Slot &slot)
 {
-    slot.tracked.id = 0;
+    slot.tracked = RoundConfig();
+    slot.requested = RoundConfig();
+    slot.requestedAttempted = false;
+    slot.afterGenerate = Operation::Status;
     slot.small = 0;
     slot.big = 0;
     slot.completed = false;
     slot.countersDecreased = false;
+}
+
+void PuzzleMaster::trackRound(Slot &slot, const RoundConfig &round)
+{
+    if (sameRound(slot.tracked, round)) {
+        return;
+    }
+
+    slot.tracked = round;
+    slot.small = 0;
+    slot.big = 0;
+    slot.completed = false;
+    slot.countersDecreased = false;
+}
+
+void PuzzleMaster::queueStop(Slot &slot, uint64_t round)
+{
+    slot.command = Frame();
+    slot.command.operation = Operation::Stop;
+    slot.command.status.type = slot.module.status.type;
+    slot.command.status.round.id = round;
+    slot.pending = true;
+    slot.attempted = false;
+    slot.afterGenerate = Operation::Status;
+}
+
+void PuzzleMaster::queueReset(Slot &slot)
+{
+    if (slot.pending && slot.command.operation == Operation::Generate && !slot.attempted) {
+        slot.requested = RoundConfig();
+        slot.requestedAttempted = false;
+    }
+
+    slot.command = Frame();
+    slot.command.operation = Operation::Reset;
+    slot.command.status.type = slot.module.status.type;
+    slot.pending = true;
+    slot.attempted = false;
+    slot.afterGenerate = Operation::Status;
 }
 
 void PuzzleMaster::confirmCommand(Slot &slot, const Status &status)
@@ -300,6 +405,16 @@ void PuzzleMaster::confirmCommand(Slot &slot, const Status &status)
 
     switch (slot.command.operation) {
         case Operation::Generate:
+            if (slot.afterGenerate != Operation::Status &&
+                sameRound(slot.command.status.round, status.round)) {
+                if (slot.afterGenerate == Operation::Stop) {
+                    queueStop(slot, status.round.id);
+                } else {
+                    queueReset(slot);
+                }
+                return;
+            }
+
             // Preparing означает, что игровой код ещё не закончил генерацию.
             confirmed = sameRound(slot.command.status.round, status.round) &&
                         status.state != State::Waiting &&

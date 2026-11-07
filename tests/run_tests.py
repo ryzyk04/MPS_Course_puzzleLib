@@ -59,7 +59,8 @@ def coverage_report(root, build, objects, gcov):
             document = json.load(stream)
         for item in document["files"]:
             source = Path(item["file"]).resolve()
-            if not source.is_relative_to(root / "src"):
+            if not (source.is_relative_to(root / "src") or
+                    source.is_relative_to(root / "include")):
                 continue
 
             entry = files.setdefault(str(source.relative_to(root)), {
@@ -136,18 +137,26 @@ def main():
     if options.coverage and gcov is None:
         parser.error("gcov was not found. Use gcov from the same GCC installation.")
 
+    build_checks = execute([sys.executable, root / "tests" / "test_build_config.py"])
+    print(build_checks.stdout, end="")
+    if build_checks.returncode:
+        return build_checks.returncode
+
     sources = [
-        root / "src" / name
-        for name in ("Protocol.cpp", "Node.cpp", "Master.cpp", "I2c.cpp")
+        root / "src" / "core" / name
+        for name in ("Protocol.cpp", "Node.cpp", "Master.cpp")
+    ]
+    sources += [
+        root / "src" / "avr" / "AvrTwi.cpp",
+        root / "src" / "esp32" / "EspIdf.cpp",
     ]
     sources += sorted((root / "tests" / "host").glob("*.cpp"))
 
     common = [
         "-std=c++17", "-O0", "-g", "-Wall", "-Wextra", "-Werror", "-pedantic",
-        "-DARDUINO_ARCH_AVR",
         "-I", root / "tests" / "host" / "stubs",
         "-I", root / "tests" / "host",
-        "-I", root / "src",
+        "-I", root / "include",
     ]
     if options.coverage:
         common += ["--coverage", "-fprofile-abs-path"]

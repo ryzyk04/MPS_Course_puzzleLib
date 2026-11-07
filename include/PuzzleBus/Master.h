@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Protocol.h"
+#include "Config.h"
 
 namespace PuzzleBus {
 
@@ -12,13 +13,6 @@ public:
 
     virtual bool write(uint8_t address, const uint8_t *data, size_t size) = 0;
     virtual size_t read(uint8_t address, uint8_t *data, size_t capacity) = 0;
-};
-
-struct MasterConfig {
-    // Минимальная пауза между НАЧАЛАМИ полных обходов всех адресов.
-    uint32_t pollIntervalMs = 50;
-
-    uint8_t failuresBeforeOffline = 3;
 };
 
 // Последний известный снимок. При потере связи status сохраняет старые данные.
@@ -78,7 +72,8 @@ public:
     void update(uint32_t now);
 
     // Ставят команду в ожидание. true означает постановку, а не доставку.
-    // На один адрес хранится одна команда; новая заменяет предыдущую.
+    // Неотправленная команда заменяется новой. Уже отправленный Generate
+    // с неизвестным исходом сначала должен быть замечен в ответе.
     bool start(uint8_t address, const RoundConfig &round);
     bool stop(uint8_t address);
     bool reset(uint8_t address);
@@ -95,6 +90,12 @@ private:
         // Команда повторяется при опросах до подтверждения состоянием.
         Frame command;
         bool pending = false;
+        bool attempted = false;
+        Operation afterGenerate = Operation::Status;
+        bool requestedAttempted = false;
+
+        // Последний заказанный раунд отдельно от фактически наблюдаемого.
+        RoundConfig requested;
 
         uint8_t failures = 0;
         bool incompatible = false;
@@ -128,6 +129,9 @@ private:
     void accept(Slot &slot, const Status &status);
 
     void clearTracking(Slot &slot);
+    void trackRound(Slot &slot, const RoundConfig &round);
+    void queueStop(Slot &slot, uint64_t round);
+    void queueReset(Slot &slot);
     void confirmCommand(Slot &slot, const Status &status);
     void processGameStatus(Slot &slot, const Status &previous, bool hadStatus);
 };

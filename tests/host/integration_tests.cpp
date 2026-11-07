@@ -164,6 +164,160 @@ void registerIntegrationTests()
         CHECK(fixture.transport.node.status().state == State::Waiting);
     });
 
+    addTest("Integration/old round errors remain tracked while new writes are lost", [] {
+        IntegrationFixture fixture;
+        fixture.start(1);
+        fixture.transport.loseWrite = true;
+        CHECK(fixture.master.start(0x11, roundConfig(2)));
+        CHECK(fixture.transport.node.smallError());
+        fixture.master.update(0);
+        CHECK(fixture.log.errors(EventKind::SmallErrors) == 1);
+        CHECK(fixture.master.commandPending(0x11));
+        fixture.transport.loseWrite = false;
+        fixture.settle();
+        CHECK(fixture.transport.node.status().round.id == 2);
+        CHECK(fixture.transport.node.smallError());
+        fixture.settle();
+        CHECK(fixture.log.errors(EventKind::SmallErrors) == 2);
+    });
+
+    addTest("Integration/stop after attempted lost write eventually settles", [] {
+        IntegrationFixture fixture;
+        fixture.start();
+        fixture.transport.loseWrite = true;
+        CHECK(fixture.master.start(0x11, roundConfig(2)));
+        fixture.master.update(0);
+        CHECK(fixture.master.stop(0x11));
+        fixture.transport.loseWrite = false;
+        fixture.settle(10);
+        CHECK(!fixture.master.commandPending(0x11));
+        CHECK(fixture.transport.node.status().state == State::Stopped);
+    });
+
+    addTest("Integration/stop preparing round does not require game ready", [] {
+        IntegrationFixture fixture;
+        fixture.transport.autoReady = false;
+        CHECK(fixture.master.start(0x11, roundConfig()));
+        fixture.master.update(0);
+        CHECK(fixture.transport.node.status().state == State::Preparing);
+        CHECK(fixture.master.stop(0x11));
+        fixture.settle();
+        CHECK(!fixture.master.commandPending(0x11));
+        CHECK(fixture.transport.node.status().state == State::Stopped);
+    });
+
+    addTest("Integration/cancel delivered round still observes later errors", [] {
+        IntegrationFixture fixture;
+        fixture.start();
+        fixture.transport.refreshOnRead = false;
+        CHECK(fixture.master.start(0x11, roundConfig(2)));
+        fixture.master.update(0);
+        fixture.master.cancelCommand(0x11);
+        CHECK(!fixture.master.start(0x11, roundConfig(2, 9999)));
+        CHECK(fixture.transport.node.smallError());
+        fixture.transport.refreshOnRead = true;
+        fixture.settle();
+        CHECK(fixture.log.errors(EventKind::SmallErrors) == 1);
+        CHECK(fixture.master.module(0x11)->status.round.id == 2);
+    });
+
+    addTest("Integration/repeated start preserves knowledge of an in-flight write", [] {
+        IntegrationFixture fixture;
+        fixture.start();
+        fixture.transport.refreshOnRead = false;
+        CHECK(fixture.master.start(0x11, roundConfig(2)));
+        fixture.master.update(0);
+        CHECK(fixture.master.start(0x11, roundConfig(2)));
+        CHECK(fixture.master.stop(0x11));
+        fixture.transport.refreshOnRead = true;
+        fixture.settle();
+        CHECK(!fixture.master.commandPending(0x11));
+        CHECK(fixture.transport.node.status().state == State::Stopped);
+    });
+
+    addTest("Integration/cancel then stop still settles a delivered unseen round", [] {
+        IntegrationFixture fixture;
+        fixture.start();
+        fixture.transport.refreshOnRead = false;
+        CHECK(fixture.master.start(0x11, roundConfig(2)));
+        fixture.master.update(0);
+        fixture.master.cancelCommand(0x11);
+        CHECK(!fixture.master.start(0x11, roundConfig(3)));
+        CHECK(fixture.master.stop(0x11));
+        fixture.transport.refreshOnRead = true;
+        fixture.settle();
+        CHECK(!fixture.master.commandPending(0x11));
+        CHECK(fixture.transport.node.status().state == State::Stopped);
+        CHECK(fixture.master.start(0x11, roundConfig(3)));
+    });
+
+    addTest("Integration/requeue same delivered round after cancel is safe to stop", [] {
+        IntegrationFixture fixture;
+        fixture.start();
+        fixture.transport.refreshOnRead = false;
+        CHECK(fixture.master.start(0x11, roundConfig(2)));
+        fixture.master.update(0);
+        fixture.master.cancelCommand(0x11);
+        CHECK(fixture.master.start(0x11, roundConfig(2)));
+        CHECK(fixture.master.stop(0x11));
+        fixture.transport.refreshOnRead = true;
+        fixture.settle();
+        CHECK(!fixture.master.commandPending(0x11));
+        CHECK(fixture.transport.node.status().state == State::Stopped);
+    });
+
+    addTest("Integration/reset behind delivered generate waits past a stale waiting reply", [] {
+        IntegrationFixture fixture;
+        fixture.transport.refreshOnRead = false;
+        CHECK(fixture.master.start(0x11, roundConfig()));
+        fixture.master.update(0);
+        CHECK(fixture.master.reset(0x11));
+        fixture.master.update(0);
+        CHECK(fixture.master.commandPending(0x11));
+        fixture.transport.refreshOnRead = true;
+        fixture.settle();
+        CHECK(!fixture.master.commandPending(0x11));
+        CHECK(fixture.transport.node.status().state == State::Waiting);
+        CHECK(fixture.master.start(0x11, roundConfig(1)));
+    });
+
+    addTest("Integration/cancel delivered reset allows a fresh smaller round", [] {
+        IntegrationFixture fixture;
+        fixture.start(5);
+        fixture.transport.refreshOnRead = false;
+        CHECK(fixture.master.reset(0x11));
+        fixture.master.update(0);
+        fixture.master.cancelCommand(0x11);
+        fixture.transport.refreshOnRead = true;
+        fixture.settle();
+        // Повтор Reset подтверждает нулевое состояние и очищает историю номеров.
+        CHECK(fixture.master.reset(0x11));
+        fixture.settle();
+        CHECK(fixture.master.start(0x11, roundConfig(1)));
+    });
+
+    addTest("Integration/reset can stop an observed Preparing generation", [] {
+        IntegrationFixture fixture;
+        fixture.transport.autoReady = false;
+        CHECK(fixture.master.start(0x11, roundConfig()));
+        fixture.master.update(0);
+        CHECK(fixture.master.reset(0x11));
+        fixture.settle();
+        CHECK(fixture.transport.node.status().state == State::Waiting);
+        CHECK(!fixture.master.commandPending(0x11));
+    });
+
+    addTest("Integration/reset replaces an unsent generation without running it", [] {
+        IntegrationFixture fixture;
+        CHECK(fixture.master.start(0x11, roundConfig(5)));
+        CHECK(fixture.master.reset(0x11));
+        fixture.settle();
+        CHECK(fixture.transport.generated == 0);
+        CHECK(fixture.transport.node.status().state == State::Waiting);
+        CHECK(!fixture.master.commandPending(0x11));
+        CHECK(fixture.master.start(0x11, roundConfig(1)));
+    });
+
     addTest("Integration/REGRESSION stop before generate transmission settles", [] {
         IntegrationFixture fixture;
         CHECK(fixture.master.start(0x11, roundConfig()));

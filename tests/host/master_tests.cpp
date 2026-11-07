@@ -2,6 +2,14 @@
 
 void registerMasterTests()
 {
+    addTest("Config/master defaults come from the shared configuration header", [] {
+        const MasterConfig config;
+        CHECK(config.pollIntervalMs == Defaults::POLL_INTERVAL_MS);
+        CHECK(config.failuresBeforeOffline == Defaults::FAILURES_BEFORE_OFFLINE);
+        CHECK(Defaults::POLL_INTERVAL_MS <= 0x7FFFFFFFu);
+        CHECK(Defaults::FAILURES_BEFORE_OFFLINE > 0);
+    });
+
     addTest("Master/empty master and unknown address operations", [] {
         ScriptedTransport transport;
         PuzzleMaster master(transport);
@@ -78,7 +86,9 @@ void registerMasterTests()
 
     addTest("Master/poll interval applies to whole sweep not individual addresses", [] {
         ScriptedTransport transport;
-        PuzzleMaster master(transport);
+        MasterConfig config;
+        config.pollIntervalMs = 50;
+        PuzzleMaster master(transport, config);
         CHECK(master.addModule(0x11));
         CHECK(master.addModule(0x12));
         master.update(0);
@@ -93,7 +103,9 @@ void registerMasterTests()
 
     addTest("Master/slow sweep and millis wraparound", [] {
         ScriptedTransport transport;
-        PuzzleMaster master(transport);
+        MasterConfig config;
+        config.pollIntervalMs = 50;
+        PuzzleMaster master(transport, config);
         CHECK(master.addModule(0x11));
         CHECK(master.addModule(0x12));
         master.update(0);
@@ -102,7 +114,7 @@ void registerMasterTests()
         CHECK(transport.reads.size() == 3);
 
         ScriptedTransport wrappingTransport;
-        PuzzleMaster wrapping(wrappingTransport);
+        PuzzleMaster wrapping(wrappingTransport, config);
         CHECK(wrapping.addModule(0x11));
         wrapping.update(0xFFFFFFF0u);
         wrapping.update(33);
@@ -145,9 +157,11 @@ void registerMasterTests()
         PuzzleMaster master(transport, invalid);
         CHECK(master.addModule(0x11));
         master.update(0);
-        master.update(49);
-        CHECK(transport.reads.size() == 1);
-        master.update(50);
+        if (Defaults::POLL_INTERVAL_MS > 0) {
+            master.update(Defaults::POLL_INTERVAL_MS - 1);
+            CHECK(transport.reads.size() == 1);
+        }
+        master.update(Defaults::POLL_INTERVAL_MS);
         CHECK(transport.reads.size() == 2);
     });
 
@@ -254,6 +268,15 @@ void registerMasterTests()
         CHECK(fixture.master.start(fixture.address, roundConfig(UINT64_MAX, 9999, 2)));
         CHECK(!fixture.master.start(fixture.address, roundConfig(UINT64_MAX, 9998, 2)));
         CHECK(!fixture.master.start(fixture.address, roundConfig(3)));
+    });
+
+    addTest("Master/conflicting reported config cannot replace tracked parameters", [] {
+        MasterFixture fixture;
+        fixture.track();
+        Status conflict = playingStatus();
+        conflict.round.seed = 0;
+        fixture.observe(conflict);
+        CHECK(!fixture.master.start(fixture.address, roundConfig(1, 0)));
     });
 
     addTest("Master/generate waits for correct config and completed preparation", [] {
