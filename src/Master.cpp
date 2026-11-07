@@ -1,156 +1,389 @@
 #include "PuzzleBus/Master.h"
 
 namespace PuzzleBus {
-PuzzleMaster::PuzzleMaster(Transport &t, const MasterConfig &c) : transport_(t) { configure(c); }
-bool PuzzleMaster::configure(const MasterConfig &c) {
-  if (c.pollIntervalMs > 0x7fffffffUL || c.failuresBeforeOffline == 0) return false;
-  config_ = c; return true;
+
+PuzzleMaster::PuzzleMaster(Transport &transport, const MasterConfig &config)
+    : transport_(transport)
+{
+    configure(config);
 }
-PuzzleMaster::Slot *PuzzleMaster::find(uint8_t address) {
-  for (size_t i = 0; i < count_; ++i) if (slots_[i].module.address == address) return &slots_[i];
-  return nullptr;
-}
-const PuzzleMaster::Slot *PuzzleMaster::find(uint8_t address) const {
-  for (size_t i = 0; i < count_; ++i) if (slots_[i].module.address == address) return &slots_[i];
-  return nullptr;
-}
-bool PuzzleMaster::addModule(uint8_t address) {
-  if (address < 0x08 || address > 0x77 || count_ == MAX_MODULES || find(address)) return false;
-  slots_[count_++].module.address = address;
-  return true;
-}
-const Module *PuzzleMaster::module(uint8_t address) const {
-  const Slot *s = find(address); return s ? &s->module : nullptr;
-}
-void PuzzleMaster::setEventHandler(EventHandler handler, void *context) {
-  handler_ = handler; context_ = context;
-}
-void PuzzleMaster::emit(EventKind kind, const Slot &slot, uint16_t count) {
-  if (!handler_) return;
-  Event e; e.kind = kind; e.module = slot.module; e.count = count;
-  handler_(e, context_);
-}
-bool PuzzleMaster::start(uint8_t address, const RoundConfig &r) {
-  Slot *s = find(address);
-  if (!s || !s->module.online || !validRound(r)) return false;
-  // IDs must increase, except after an explicit reset.
-  if (r.id < s->module.status.round.id || r.id < s->tracked.id) return false;
-  if (r.id == s->module.status.round.id && !sameRound(r, s->module.status.round)) return false;
-  if (r.id == s->tracked.id && !sameRound(r, s->tracked)) return false;
-  if (s->pending && s->command.operation == Operation::Generate &&
-      r.id == s->command.status.round.id && !sameRound(r, s->command.status.round)) return false;
-  if (r.id != s->tracked.id) {
-    s->tracked = r; s->small = s->big = 0;
-    s->completed = false; s->countersDecreased = false;
-  }
-  s->command = Frame();
-  s->command.operation = Operation::Generate;
-  s->command.status.type = s->module.status.type;
-  s->command.status.round = r; s->pending = true;
-  return true;
-}
-bool PuzzleMaster::stop(uint8_t address) {
-  Slot *s = find(address);
-  if (!s || !s->module.online) return false;
-  const uint64_t round = s->tracked.id ? s->tracked.id : s->module.status.round.id;
-  if (!round) return false;
-  s->command = Frame(); s->command.operation = Operation::Stop;
-  s->command.status.type = s->module.status.type; s->command.status.round.id = round;
-  s->pending = true; return true;
-}
-bool PuzzleMaster::reset(uint8_t address) {
-  Slot *s = find(address);
-  if (!s || !s->module.online) return false;
-  s->command = Frame(); s->command.operation = Operation::Reset;
-  s->command.status.type = s->module.status.type; s->pending = true; return true;
-}
-bool PuzzleMaster::commandPending(uint8_t address) const {
-  const Slot *s = find(address); return s && s->pending;
-}
-void PuzzleMaster::cancelCommand(uint8_t address) { Slot *s = find(address); if (s) s->pending = false; }
-void PuzzleMaster::update(uint32_t now) {
-  if (!count_) return;
-  if (next_ == 0) {
-    if (begun_ && uint32_t(now - sweepAt_) < config_.pollIntervalMs) return;
-    begun_ = true; sweepAt_ = now;
-  }
-  poll(slots_[next_]);
-  if (++next_ == count_) next_ = 0;
-}
-void PuzzleMaster::poll(Slot &s) {
-  uint8_t packet[FRAME_SIZE];
-  if (s.pending && s.module.online && encode(s.command, packet, sizeof(packet)))
-    transport_.write(s.module.address, packet, sizeof(packet));
-  const size_t size = transport_.read(s.module.address, packet, sizeof(packet));
-  Frame frame;
-  const DecodeResult result = decode(packet, size, frame);
-  if (result != DecodeResult::Ok || frame.operation != Operation::Status) {
-    if (result == DecodeResult::IncompatibleVersion && !s.incompatible) {
-      s.incompatible = true; emit(EventKind::IncompatibleVersion, s);
+
+bool PuzzleMaster::configure(const MasterConfig &config)
+{
+    if (config.pollIntervalMs > 0x7FFFFFFFUL ||
+        config.failuresBeforeOffline == 0) {
+        return false;
     }
-    if (s.failures < UINT8_MAX) ++s.failures;
-    if (s.module.online && s.failures >= config_.failuresBeforeOffline) {
-      s.module.online = false; emit(EventKind::Offline, s);
-    }
-    return;
-  }
-  s.failures = 0; s.incompatible = false;
-  accept(s, frame.status);
+
+    config_ = config;
+    return true;
 }
-void PuzzleMaster::accept(Slot &s, const Status &status) {
-  const bool wasOnline = s.module.online;
-  const bool hadStatus = s.module.hasStatus;
-  const Status previous = s.module.status;
-  const bool changedType = hadStatus && previous.type != status.type;
-  s.module.status = status; s.module.online = s.module.hasStatus = true;
-  if (changedType) {
-    s.pending = false; s.tracked.id = 0; s.small = s.big = 0;
-    s.completed = s.countersDecreased = false;
-    emit(EventKind::TypeChanged, s);
-  }
-  if (!wasOnline) emit(EventKind::Online, s);
-  if (s.pending) {
-    bool confirmed = false;
-    switch (s.command.operation) {
-      case Operation::Generate:
-        confirmed = sameRound(s.command.status.round, status.round) &&
-          status.state != State::Waiting && status.state != State::Preparing;
-        break;
-      case Operation::Stop:
-        confirmed = status.round.id == s.command.status.round.id &&
-          (status.state == State::Stopped || status.state == State::Solved || status.state == State::Failed);
-        break;
-      case Operation::Reset:
-        confirmed = status.state == State::Waiting && status.round.id == 0;
-        if (confirmed) {
-          s.tracked.id = 0; s.small = s.big = 0;
-          s.completed = s.countersDecreased = false;
+
+PuzzleMaster::Slot *PuzzleMaster::find(uint8_t address)
+{
+    for (size_t index = 0; index < count_; ++index) {
+        if (slots_[index].module.address == address) {
+            return &slots_[index];
         }
-        break;
-      default: break;
     }
-    if (confirmed) { s.pending = false; emit(EventKind::CommandConfirmed, s); }
-  }
-  if (s.tracked.id && !sameRound(status.round, s.tracked)) {
-    if (!hadStatus || !sameRound(previous.round, status.round))
-      emit(EventKind::RoundMismatch, s);
-  } else if (s.tracked.id) {
-    const bool decreased = status.smallErrors < s.small || status.bigErrors < s.big;
-    if (decreased && !s.countersDecreased) emit(EventKind::CounterDecreased, s);
-    s.countersDecreased = decreased;
-    // Keep high water marks across reconnects/reboots: never repeat a penalty.
-    if (status.smallErrors > s.small) {
-      const uint16_t delta = status.smallErrors - s.small;
-      s.small = status.smallErrors; emit(EventKind::SmallErrors, s, delta);
-    }
-    if (status.bigErrors > s.big) {
-      const uint16_t delta = status.bigErrors - s.big;
-      s.big = status.bigErrors; emit(EventKind::BigErrors, s, delta);
-    }
-    if (!s.completed && (status.state == State::Solved || status.state == State::Failed)) {
-      s.completed = true; emit(EventKind::Completed, s);
-    }
-  }
-  emit(EventKind::StatusReceived, s);
+
+    return nullptr;
 }
+
+const PuzzleMaster::Slot *PuzzleMaster::find(uint8_t address) const
+{
+    for (size_t index = 0; index < count_; ++index) {
+        if (slots_[index].module.address == address) {
+            return &slots_[index];
+        }
+    }
+
+    return nullptr;
 }
+
+bool PuzzleMaster::addModule(uint8_t address)
+{
+    if (address < 0x08 || address > 0x77 ||
+        count_ == MAX_MODULES || find(address)) {
+        return false;
+    }
+
+    slots_[count_].module.address = address;
+    ++count_;
+
+    return true;
+}
+
+const Module *PuzzleMaster::module(uint8_t address) const
+{
+    const Slot *slot = find(address);
+    return slot ? &slot->module : nullptr;
+}
+
+void PuzzleMaster::setEventHandler(EventHandler handler, void *context)
+{
+    handler_ = handler;
+    context_ = context;
+}
+
+void PuzzleMaster::emit(EventKind kind, const Slot &slot, uint16_t count)
+{
+    if (!handler_) {
+        return;
+    }
+
+    Event event;
+    event.kind = kind;
+    event.module = slot.module;
+    event.count = count;
+
+    handler_(event, context_);
+}
+
+bool PuzzleMaster::start(uint8_t address, const RoundConfig &round)
+{
+    Slot *slot = find(address);
+
+    if (!slot || !slot->module.online || !validRound(round)) {
+        return false;
+    }
+
+    // Номер не должен идти назад ни относительно ведомой, ни относительно
+    // уже поставленного в ожидание раунда. Reset очищает это ограничение.
+    if (round.id < slot->module.status.round.id || round.id < slot->tracked.id) {
+        return false;
+    }
+
+    // Один и тот же номер всегда должен означать одинаковые параметры.
+    if (round.id == slot->module.status.round.id &&
+        !sameRound(round, slot->module.status.round)) {
+        return false;
+    }
+
+    if (round.id == slot->tracked.id && !sameRound(round, slot->tracked)) {
+        return false;
+    }
+
+    if (slot->pending &&
+        slot->command.operation == Operation::Generate &&
+        round.id == slot->command.status.round.id &&
+        !sameRound(round, slot->command.status.round)) {
+        return false;
+    }
+
+    // Повтор start() того же раунда сохраняет историю уже выданных событий.
+    if (round.id != slot->tracked.id) {
+        slot->tracked = round;
+        slot->small = 0;
+        slot->big = 0;
+        slot->completed = false;
+        slot->countersDecreased = false;
+    }
+
+    slot->command = Frame();
+    slot->command.operation = Operation::Generate;
+    slot->command.status.type = slot->module.status.type;
+    slot->command.status.round = round;
+    slot->pending = true;
+
+    return true;
+}
+
+bool PuzzleMaster::stop(uint8_t address)
+{
+    Slot *slot = find(address);
+
+    if (!slot || !slot->module.online) {
+        return false;
+    }
+
+    const uint64_t round = slot->tracked.id
+        ? slot->tracked.id
+        : slot->module.status.round.id;
+
+    if (!round) {
+        return false;
+    }
+
+    slot->command = Frame();
+    slot->command.operation = Operation::Stop;
+    slot->command.status.type = slot->module.status.type;
+    slot->command.status.round.id = round;
+    slot->pending = true;
+
+    return true;
+}
+
+bool PuzzleMaster::reset(uint8_t address)
+{
+    Slot *slot = find(address);
+
+    if (!slot || !slot->module.online) {
+        return false;
+    }
+
+    slot->command = Frame();
+    slot->command.operation = Operation::Reset;
+    slot->command.status.type = slot->module.status.type;
+    slot->pending = true;
+
+    return true;
+}
+
+bool PuzzleMaster::commandPending(uint8_t address) const
+{
+    const Slot *slot = find(address);
+    return slot && slot->pending;
+}
+
+void PuzzleMaster::cancelCommand(uint8_t address)
+{
+    Slot *slot = find(address);
+
+    if (slot) {
+        slot->pending = false;
+    }
+}
+
+void PuzzleMaster::update(uint32_t now)
+{
+    if (!count_) {
+        return;
+    }
+
+    // Период ограничивает начало обхода, а не каждую отдельную транзакцию.
+    // Вычитание uint32_t сохраняет работу при переполнении millis().
+    if (next_ == 0) {
+        if (begun_ && uint32_t(now - sweepAt_) < config_.pollIntervalMs) {
+            return;
+        }
+
+        begun_ = true;
+        sweepAt_ = now;
+    }
+
+    poll(slots_[next_]);
+    ++next_;
+
+    if (next_ == count_) {
+        next_ = 0;
+    }
+}
+
+void PuzzleMaster::poll(Slot &slot)
+{
+    uint8_t packet[FRAME_SIZE];
+
+    // Запись сама по себе не подтверждает выполнение команды.
+    // Даже после ошибки записи читаем состояние: предыдущая попытка могла дойти.
+    if (slot.pending && slot.module.online &&
+        encode(slot.command, packet, sizeof(packet))) {
+        transport_.write(slot.module.address, packet, sizeof(packet));
+    }
+
+    const size_t size = transport_.read(slot.module.address, packet, sizeof(packet));
+
+    Frame frame;
+    const DecodeResult result = decode(packet, size, frame);
+
+    if (result != DecodeResult::Ok || frame.operation != Operation::Status) {
+        // Не повторяем уведомление о версии на каждом неудачном опросе.
+        if (result == DecodeResult::IncompatibleVersion && !slot.incompatible) {
+            slot.incompatible = true;
+            emit(EventKind::IncompatibleVersion, slot);
+        }
+
+        if (slot.failures < UINT8_MAX) {
+            ++slot.failures;
+        }
+
+        if (slot.module.online &&
+            slot.failures >= config_.failuresBeforeOffline) {
+            slot.module.online = false;
+            emit(EventKind::Offline, slot);
+        }
+
+        return;
+    }
+
+    slot.failures = 0;
+    slot.incompatible = false;
+
+    accept(slot, frame.status);
+}
+
+void PuzzleMaster::accept(Slot &slot, const Status &status)
+{
+    const bool wasOnline = slot.module.online;
+    const bool hadStatus = slot.module.hasStatus;
+    const Status previous = slot.module.status;
+    const bool changedType = hadStatus && previous.type != status.type;
+
+    slot.module.status = status;
+    slot.module.online = true;
+    slot.module.hasStatus = true;
+
+    // По адресу появилась другая головоломка. Не переносим на неё команды
+    // и историю событий предыдущего устройства.
+    if (changedType) {
+        slot.pending = false;
+        clearTracking(slot);
+        emit(EventKind::TypeChanged, slot);
+    }
+
+    if (!wasOnline) {
+        emit(EventKind::Online, slot);
+    }
+
+    confirmCommand(slot, status);
+    processGameStatus(slot, previous, hadStatus);
+
+    emit(EventKind::StatusReceived, slot);
+}
+
+void PuzzleMaster::clearTracking(Slot &slot)
+{
+    slot.tracked.id = 0;
+    slot.small = 0;
+    slot.big = 0;
+    slot.completed = false;
+    slot.countersDecreased = false;
+}
+
+void PuzzleMaster::confirmCommand(Slot &slot, const Status &status)
+{
+    if (!slot.pending) {
+        return;
+    }
+
+    bool confirmed = false;
+
+    switch (slot.command.operation) {
+        case Operation::Generate:
+            // Preparing означает, что игровой код ещё не закончил генерацию.
+            confirmed = sameRound(slot.command.status.round, status.round) &&
+                        status.state != State::Waiting &&
+                        status.state != State::Preparing;
+            break;
+
+        case Operation::Stop:
+            // Уже завершённая головоломка тоже не требует дальнейшей остановки.
+            confirmed = status.round.id == slot.command.status.round.id &&
+                        (status.state == State::Stopped ||
+                         status.state == State::Solved ||
+                         status.state == State::Failed);
+            break;
+
+        case Operation::Reset:
+            confirmed = status.state == State::Waiting && status.round.id == 0;
+
+            if (confirmed) {
+                clearTracking(slot);
+            }
+            break;
+
+        default:
+            break;
+    }
+
+    if (confirmed) {
+        slot.pending = false;
+        emit(EventKind::CommandConfirmed, slot);
+    }
+}
+
+void PuzzleMaster::processGameStatus(
+    Slot &slot,
+    const Status &previous,
+    bool hadStatus
+)
+{
+    const Status &status = slot.module.status;
+
+    // Без явного start() мастер только наблюдает, не выдавая игровые события.
+    if (!slot.tracked.id) {
+        return;
+    }
+
+    if (!sameRound(status.round, slot.tracked)) {
+        if (!hadStatus || !sameRound(previous.round, status.round)) {
+            emit(EventKind::RoundMismatch, slot);
+        }
+
+        return;
+    }
+
+    const bool decreased =
+        status.smallErrors < slot.small || status.bigErrors < slot.big;
+
+    if (decreased && !slot.countersDecreased) {
+        emit(EventKind::CounterDecreased, slot);
+    }
+
+    slot.countersDecreased = decreased;
+
+    // Сохраняем максимумы даже после переподключения или сброса счётчика.
+    // Один и тот же ответ не должен повторно начислять штраф.
+    if (status.smallErrors > slot.small) {
+        const uint16_t delta = status.smallErrors - slot.small;
+        slot.small = status.smallErrors;
+
+        emit(EventKind::SmallErrors, slot, delta);
+    }
+
+    if (status.bigErrors > slot.big) {
+        const uint16_t delta = status.bigErrors - slot.big;
+        slot.big = status.bigErrors;
+
+        emit(EventKind::BigErrors, slot, delta);
+    }
+
+    // Сначала отдаём все новые ошибки, затем итог головоломки — один раз.
+    if (!slot.completed &&
+        (status.state == State::Solved || status.state == State::Failed)) {
+        slot.completed = true;
+        emit(EventKind::Completed, slot);
+    }
+}
+
+} // namespace PuzzleBus
