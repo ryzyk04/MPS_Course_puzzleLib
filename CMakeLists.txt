@@ -17,14 +17,14 @@ if(COMMAND idf_component_register)
     return()
 endif()
 
-project(PuzzleBus VERSION 0.2.1 LANGUAGES CXX)
+project(PuzzleBus VERSION 0.3.0 LANGUAGES CXX)
 
 set(PUZZLEBUS_PLATFORM "core" CACHE STRING "PuzzleBus target: core or avr")
 set_property(CACHE PUZZLEBUS_PLATFORM PROPERTY STRINGS core avr)
 
 set(PUZZLEBUS_SOURCES ${PUZZLEBUS_CORE_SOURCES})
 if(PUZZLEBUS_PLATFORM STREQUAL "avr")
-    list(APPEND PUZZLEBUS_SOURCES src/avr/AvrTwi.cpp)
+    list(APPEND PUZZLEBUS_SOURCES src/avr/AvrTwi.cpp src/avr/Runtime.cpp)
 elseif(NOT PUZZLEBUS_PLATFORM STREQUAL "core")
     message(FATAL_ERROR "PUZZLEBUS_PLATFORM must be core or avr; use ESP-IDF for ESP32")
 endif()

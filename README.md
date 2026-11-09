@@ -3,7 +3,7 @@
 Библиотека общения мастера игры и модулей головоломок по I²C.
 Мастер опрашивает адреса, головоломки отвечают подготовленным снимком состояния.
 
-Версия пакета 0.2.1. Версия протокола 1, пакет 22 байта.
+Версия пакета 0.3.0. Версия протокола 1, пакет 22 байта.
 
 ## Платформы и сборка
 
@@ -339,3 +339,20 @@ python tests/run_tests.py --coverage
 
 Описание аппаратных состояний соответствует [документации ATmega328P](https://ww1.microchip.com/downloads/en/DeviceDoc/Atmel-7810-Automotive-Microcontrollers-ATmega328P_Datasheet.pdf).
 Адаптер мастера использует [API ESP-IDF I²C](https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/peripherals/i2c.html).
+
+
+## Локальное внедрение в проекты
+
+Репозитории puzzle_bus, wires, simon, labyrinth и master лежат рядом в MPS_course.
+В каждой прошивке настроен lib_deps = symlink://../puzzle_bus.
+Simon и labyrinth используют PuzzleNode/AvrTwiNode, wires — PuzzleMaster
+и PuzzleNode собственной игры. Master ESP32 использует общий UartProtocol.h
+для прежнего UART-моста.
+
+Для проекта, которому нужны только переносимое ядро и UART, доступна настройка
+custom_puzzle_bus_core_only = yes. На ESP32 она исключает ESP-IDF I²C-драйвер.
+Библиотека не требует перевода master с Arduino в рамках этого внедрения.
+
+AVR Runtime.cpp предоставляет operator delete для виртуального Transport:
+avr-libc без Arduino не предоставляет эту часть C++ runtime.
+Приложения используют статические объекты, динамическое выделение не добавлено.

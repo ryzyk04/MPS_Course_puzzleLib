@@ -1,6 +1,6 @@
 {
   "name": "PuzzleBus",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Puzzle protocol with native ATmega328P TWI and ESP-IDF I2C.",
   "keywords": [
     "i2c",
