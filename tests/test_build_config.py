@@ -53,11 +53,16 @@ def selected_sources(environment):
 class BuildConfigTests(unittest.TestCase):
     def test_avr_selects_core_and_avr_only(self):
         self.assertEqual(selected_sources(BuildEnvironment("atmelavr")),
-                         CORE | {"avr/AvrTwi.cpp"})
+                         CORE | {"avr/AvrTwi.cpp", "avr/Runtime.cpp"})
 
     def test_esp32_selects_core_and_esp32_only(self):
         self.assertEqual(selected_sources(BuildEnvironment("espressif32")),
                          CORE | {"esp32/EspIdf.cpp"})
+
+    def test_esp32_uart_gateway_can_select_core_without_idf_driver(self):
+        environment = BuildEnvironment("espressif32")
+        environment.GetProjectOption = lambda name, default: "yes"
+        self.assertEqual(selected_sources(environment), CORE)
 
     def test_native_selects_core_only(self):
         self.assertEqual(selected_sources(BuildEnvironment("native")), CORE)
