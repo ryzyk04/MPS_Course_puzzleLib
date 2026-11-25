@@ -8,8 +8,10 @@ namespace PuzzleBus {
 // Все методы вызываются из основного цикла, а не из прерываний.
 class PuzzleNode {
 public:
+    // Создаёт модуль заданного типа в состоянии Waiting, без активного раунда.
     explicit PuzzleNode(PuzzleType type);
 
+    // Возвращает текущее состояние для формирования ответа мастеру.
     const Status &status() const
     {
         return status_;
@@ -32,7 +34,7 @@ public:
     bool finish(bool solved);
 
 private:
-    Status status_;
+    Status status_; // Раунд, состояние и накопленные ошибки для следующего ответа.
 
     // Почтовый ящик для игрового кода: команда ждёт вызова takeCommand().
     Command command_;

@@ -20,9 +20,10 @@ constexpr int I2C_TIMEOUT_MS = 10;
 
 } // namespace Defaults
 
+// Настройки конкретного мастера; можно передать при создании или через configure().
 struct MasterConfig {
-    uint32_t pollIntervalMs = Defaults::POLL_INTERVAL_MS;
-    uint8_t failuresBeforeOffline = Defaults::FAILURES_BEFORE_OFFLINE;
+    uint32_t pollIntervalMs = Defaults::POLL_INTERVAL_MS; // Период начала обходов, мс.
+    uint8_t failuresBeforeOffline = Defaults::FAILURES_BEFORE_OFFLINE; // Порог потери связи.
 };
 
 } // namespace PuzzleBus

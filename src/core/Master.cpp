@@ -2,12 +2,14 @@
 
 namespace PuzzleBus {
 
+// Сохраняем транспорт приложения; обращения к шине начнутся только в update().
 PuzzleMaster::PuzzleMaster(Transport &transport, const MasterConfig &config)
     : transport_(transport)
 {
     configure(config);
 }
 
+// Проверяем диапазон периода и ненулевой порог отключения до замены настроек.
 bool PuzzleMaster::configure(const MasterConfig &config)
 {
     if (config.pollIntervalMs > 0x7FFFFFFFUL ||
@@ -19,6 +21,7 @@ bool PuzzleMaster::configure(const MasterConfig &config)
     return true;
 }
 
+// Ищем запись только среди зарегистрированных адресов.
 PuzzleMaster::Slot *PuzzleMaster::find(uint8_t address)
 {
     for (size_t index = 0; index < count_; ++index) {
@@ -30,6 +33,7 @@ PuzzleMaster::Slot *PuzzleMaster::find(uint8_t address)
     return nullptr;
 }
 
+// Тот же поиск для чтения из const-методов, без права менять запись.
 const PuzzleMaster::Slot *PuzzleMaster::find(uint8_t address) const
 {
     for (size_t index = 0; index < count_; ++index) {
@@ -41,6 +45,7 @@ const PuzzleMaster::Slot *PuzzleMaster::find(uint8_t address) const
     return nullptr;
 }
 
+// Добавляем адрес в список опроса. Зарезервированные адреса и повторы запрещены.
 bool PuzzleMaster::addModule(uint8_t address)
 {
     if (address < 0x08 || address > 0x77 ||
@@ -54,18 +59,21 @@ bool PuzzleMaster::addModule(uint8_t address)
     return true;
 }
 
+// Отдаём приложению данные модуля, скрывая внутренние флаги и очередь команды.
 const Module *PuzzleMaster::module(uint8_t address) const
 {
     const Slot *slot = find(address);
     return slot ? &slot->module : nullptr;
 }
 
+// nullptr отключает уведомления; context позволяет передать обработчику объект приложения.
 void PuzzleMaster::setEventHandler(EventHandler handler, void *context)
 {
     handler_ = handler;
     context_ = context;
 }
 
+// Событие — локальный вызов функции приложения, а не новый пакет на шине.
 void PuzzleMaster::emit(EventKind kind, const Slot &slot, uint16_t count)
 {
     if (!handler_) {
@@ -80,6 +88,7 @@ void PuzzleMaster::emit(EventKind kind, const Slot &slot, uint16_t count)
     handler_(event, context_);
 }
 
+// Ставим Generate в единственный ящик этого адреса. До опроса записи на шину нет.
 bool PuzzleMaster::start(uint8_t address, const RoundConfig &round)
 {
     Slot *slot = find(address);
@@ -109,6 +118,7 @@ bool PuzzleMaster::start(uint8_t address, const RoundConfig &round)
         return false;
     }
 
+    // Даже неудачная запись могла дойти: ждём статуса, проясняющего её результат.
     const bool awaitingObservation = slot->requested.id && slot->requestedAttempted &&
         !sameRound(slot->module.status.round, slot->requested);
 
@@ -130,6 +140,7 @@ bool PuzzleMaster::start(uint8_t address, const RoundConfig &round)
         trackRound(*slot, round);
     }
 
+    // Собираем новый пакет и разрешаем его отправку при следующих опросах.
     slot->command = Frame();
     slot->command.operation = Operation::Generate;
     slot->command.status.type = slot->module.status.type;
@@ -141,6 +152,7 @@ bool PuzzleMaster::start(uint8_t address, const RoundConfig &round)
     return true;
 }
 
+// Если запуск ещё в пути, сначала выясняем его раунд, затем отправляем Stop.
 bool PuzzleMaster::stop(uint8_t address)
 {
     Slot *slot = find(address);
@@ -188,6 +200,7 @@ bool PuzzleMaster::stop(uint8_t address)
     return true;
 }
 
+// Сброс также не должен обгонять уже отправленный запуск с неизвестным исходом.
 bool PuzzleMaster::reset(uint8_t address)
 {
     Slot *slot = find(address);
@@ -218,12 +231,14 @@ bool PuzzleMaster::reset(uint8_t address)
     return true;
 }
 
+// Наличие команды в ожидании не означает, что она уже попала на шину.
 bool PuzzleMaster::commandPending(uint8_t address) const
 {
     const Slot *slot = find(address);
     return slot && slot->pending;
 }
 
+// Убираем будущие повторы. Исполнение уже доставленного пакета отменить нельзя.
 void PuzzleMaster::cancelCommand(uint8_t address)
 {
     Slot *slot = find(address);
@@ -239,6 +254,7 @@ void PuzzleMaster::cancelCommand(uint8_t address)
     }
 }
 
+// Один вызов обслуживает максимум один адрес; ожидание периода делается возвратом.
 void PuzzleMaster::update(uint32_t now)
 {
     if (!count_) {
@@ -256,6 +272,8 @@ void PuzzleMaster::update(uint32_t now)
         sweepAt_ = now;
     }
 
+    // Следующий адрес обслужится при следующем вызове update(), без паузы 50 мс
+    // между соседними адресами. Период проверяется только в начале полного обхода.
     poll(slots_[next_]);
     ++next_;
 
@@ -264,6 +282,7 @@ void PuzzleMaster::update(uint32_t now)
     }
 }
 
+// Общий буфер используется сначала для команды, затем для прочитанного ответа.
 void PuzzleMaster::poll(Slot &slot)
 {
     uint8_t packet[FRAME_SIZE];
@@ -279,6 +298,7 @@ void PuzzleMaster::poll(Slot &slot)
         transport_.write(slot.module.address, packet, sizeof(packet));
     }
 
+    // Чтение выполняем и для offline-модулей, чтобы заметить восстановление связи.
     const size_t size = transport_.read(slot.module.address, packet, sizeof(packet));
 
     Frame frame;
@@ -291,6 +311,7 @@ void PuzzleMaster::poll(Slot &slot)
             emit(EventKind::IncompatibleVersion, slot);
         }
 
+        // Ошибка длины, CRC, полей или неверная операция считаются неудачным опросом.
         if (slot.failures < UINT8_MAX) {
             ++slot.failures;
         }
@@ -304,12 +325,14 @@ void PuzzleMaster::poll(Slot &slot)
         return;
     }
 
+    // Один корректный ответ прерывает последовательность неудачных опросов.
     slot.failures = 0;
     slot.incompatible = false;
 
     accept(slot, frame.status);
 }
 
+// Старый снимок нужен для сравнения, новый — для событий и подтверждения команды.
 void PuzzleMaster::accept(Slot &slot, const Status &status)
 {
     const bool wasOnline = slot.module.online;
@@ -333,6 +356,7 @@ void PuzzleMaster::accept(Slot &slot, const Status &status)
         emit(EventKind::Online, slot);
     }
 
+    // Раунд замечен в ответе: теперь его ошибки можно учитывать, даже в Preparing.
     if (slot.requested.id && sameRound(status.round, slot.requested)) {
         slot.requestedAttempted = false;
         trackRound(slot, status.round);
@@ -344,6 +368,7 @@ void PuzzleMaster::accept(Slot &slot, const Status &status)
     emit(EventKind::StatusReceived, slot);
 }
 
+// Очищаем историю раунда при подтверждённом Reset или смене типа устройства.
 void PuzzleMaster::clearTracking(Slot &slot)
 {
     slot.tracked = RoundConfig();
@@ -356,6 +381,7 @@ void PuzzleMaster::clearTracking(Slot &slot)
     slot.countersDecreased = false;
 }
 
+// Повтор того же раунда сохраняет историю, новый раунд начинает её с нуля.
 void PuzzleMaster::trackRound(Slot &slot, const RoundConfig &round)
 {
     if (sameRound(slot.tracked, round)) {
@@ -369,6 +395,7 @@ void PuzzleMaster::trackRound(Slot &slot, const RoundConfig &round)
     slot.countersDecreased = false;
 }
 
+// Stop содержит ID того раунда, который требуется остановить.
 void PuzzleMaster::queueStop(Slot &slot, uint64_t round)
 {
     slot.command = Frame();
@@ -380,6 +407,7 @@ void PuzzleMaster::queueStop(Slot &slot, uint64_t round)
     slot.afterGenerate = Operation::Status;
 }
 
+// Reset очищает состояние модуля целиком и не требует ID текущего раунда.
 void PuzzleMaster::queueReset(Slot &slot)
 {
     if (slot.pending && slot.command.operation == Operation::Generate && !slot.attempted) {
@@ -395,6 +423,7 @@ void PuzzleMaster::queueReset(Slot &slot)
     slot.afterGenerate = Operation::Status;
 }
 
+// Команда подтверждается содержимым статуса, а не успешной записью транспорта.
 void PuzzleMaster::confirmCommand(Slot &slot, const Status &status)
 {
     if (!slot.pending) {
@@ -405,6 +434,8 @@ void PuzzleMaster::confirmCommand(Slot &slot, const Status &status)
 
     switch (slot.command.operation) {
         case Operation::Generate:
+            // Отложенный Stop/Reset можно отправить сразу после появления раунда,
+            // не дожидаясь, пока игровой код закончит подготовку.
             if (slot.afterGenerate != Operation::Status &&
                 sameRound(slot.command.status.round, status.round)) {
                 if (slot.afterGenerate == Operation::Stop) {
@@ -430,6 +461,7 @@ void PuzzleMaster::confirmCommand(Slot &slot, const Status &status)
             break;
 
         case Operation::Reset:
+            // Признак выполненного сброса: ожидание без активного раунда.
             confirmed = status.state == State::Waiting && status.round.id == 0;
 
             if (confirmed) {
@@ -447,6 +479,7 @@ void PuzzleMaster::confirmCommand(Slot &slot, const Status &status)
     }
 }
 
+// Выделяем события из накопительных счётчиков; штрафы определяет внешний обработчик.
 void PuzzleMaster::processGameStatus(
     Slot &slot,
     const Status &previous,
@@ -468,6 +501,7 @@ void PuzzleMaster::processGameStatus(
         return;
     }
 
+    // Снижение может указывать на перезапуск модуля. Уже учтённые ошибки не забываем.
     const bool decreased =
         status.smallErrors < slot.small || status.bigErrors < slot.big;
 
@@ -480,6 +514,7 @@ void PuzzleMaster::processGameStatus(
     // Сохраняем максимумы даже после переподключения или сброса счётчика.
     // Один и тот же ответ не должен повторно начислять штраф.
     if (status.smallErrors > slot.small) {
+        // Например, было 2, стало 5: приложению сообщаем о трёх новых ошибках.
         const uint16_t delta = status.smallErrors - slot.small;
         slot.small = status.smallErrors;
 

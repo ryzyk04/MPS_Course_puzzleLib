@@ -2,13 +2,17 @@
 
 namespace PuzzleBus {
 
+// Тип задаётся приложением и сохраняется при сбросе раунда.
 PuzzleNode::PuzzleNode(PuzzleType type)
 {
     status_.type = type;
 }
 
+// Принимает команду после decode(). true означает принятие или допустимый повтор.
+// Игру здесь не вызываем: она позднее заберёт команду через takeCommand().
 bool PuzzleNode::receive(const Frame &frame)
 {
+    // Команда для другого типа головоломки не должна менять наш модуль.
     if (frame.status.type != status_.type) {
         return false;
     }
@@ -26,15 +30,18 @@ bool PuzzleNode::receive(const Frame &frame)
             return sameRound(round, status_.round);
         }
 
+        // В ящике только одна команда. Старый раунд также не принимаем.
         if (pending_ || round.id < status_.round.id) {
             return false;
         }
 
+        // Новый раунд начинает собственный учёт ошибок и этап подготовки.
         status_.round = round;
         status_.smallErrors = 0;
         status_.bigErrors = 0;
         status_.state = State::Preparing;
     } else if (frame.operation == Operation::Stop) {
+        // Поздняя команда остановки прежнего раунда не должна остановить новый.
         if (round.id == 0 || round.id != status_.round.id) {
             return false;
         }
@@ -76,6 +83,7 @@ bool PuzzleNode::receive(const Frame &frame)
     return true;
 }
 
+// Выдаёт команду один раз и освобождает ящик; false означает, что команд нет.
 bool PuzzleNode::takeCommand(Command &out)
 {
     if (!pending_) {
@@ -88,6 +96,7 @@ bool PuzzleNode::takeCommand(Command &out)
     return true;
 }
 
+// Игровой код закончил подготовку. Это изменение попадёт в следующий статус.
 bool PuzzleNode::ready()
 {
     if (pending_ || status_.state != State::Preparing) {
@@ -98,12 +107,14 @@ bool PuzzleNode::ready()
     return true;
 }
 
+// Регистрирует маленькую ошибку только во время игры; отдельный пакет не отправляет.
 bool PuzzleNode::smallError()
 {
     if (status_.state != State::Playing) {
         return false;
     }
 
+    // На пределе 65535 оставляем максимум, чтобы счётчик не обнулился.
     if (status_.smallErrors != UINT16_MAX) {
         ++status_.smallErrors;
     }
@@ -111,6 +122,7 @@ bool PuzzleNode::smallError()
     return true;
 }
 
+// Регистрирует большую ошибку; размер штрафа определяет приложение мастера.
 bool PuzzleNode::bigError()
 {
     if (status_.state != State::Playing) {
@@ -124,6 +136,7 @@ bool PuzzleNode::bigError()
     return true;
 }
 
+// Фиксирует итог только из Playing: solved=true — победа, false — поражение.
 bool PuzzleNode::finish(bool solved)
 {
     if (status_.state != State::Playing) {

@@ -9,12 +9,15 @@
 namespace PuzzleBus {
 namespace {
 
+// Разрешает аппаратуре продолжить обмен; acknowledge управляет ответом ACK/NACK.
+// TWINT сбрасывается записью единицы, TWEN/TWIE включают TWI и его прерывание.
 void resume(bool acknowledge = true)
 {
     TWCR = _BV(TWINT) | _BV(TWEN) | _BV(TWIE) |
            (acknowledge ? _BV(TWEA) : 0);
 }
 
+// Диагностический счётчик останавливается на максимуме, а не оборачивается в ноль.
 void increment(volatile uint16_t &counter)
 {
     if (counter != UINT16_MAX) {
@@ -26,6 +29,7 @@ void increment(volatile uint16_t &counter)
 
 AvrTwiNode *AvrTwiNode::instance_ = nullptr;
 
+// Настраивает аппаратный TWI как ведомый. Только один объект может владеть им.
 bool AvrTwiNode::begin(uint8_t address)
 {
     if (active_ || instance_ || address < 0x08 || address > 0x77 ||
@@ -33,8 +37,10 @@ bool AvrTwiNode::begin(uint8_t address)
         return false;
     }
 
+    // До первого запроса мастера уже должен быть готов корректный статус Waiting.
     publish();
 
+    // Внутри блока ISR не вмешивается; после блока прежний режим прерываний вернётся.
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
         pending_ = false;
         dropped_ = 0;
@@ -47,7 +53,7 @@ bool AvrTwiNode::begin(uint8_t address)
         active_ = true;
 
         // General call выключен, маска адреса нулевая.
-        TWAR = uint8_t(address << 1);
+        TWAR = uint8_t(address << 1); // Адрес занимает старшие 7 бит регистра TWAR.
         TWAMR = 0;
         resume();
     }
@@ -55,6 +61,7 @@ bool AvrTwiNode::begin(uint8_t address)
     return true;
 }
 
+// Отключает блок и отвязывает ISR от объекта; глобальные прерывания не выключает.
 void AvrTwiNode::end()
 {
     if (!active_) {
@@ -72,6 +79,7 @@ void AvrTwiNode::end()
     }
 }
 
+// Готовит ответ заранее: обработчику прерывания останется только выдать байты.
 void AvrTwiNode::publish()
 {
     Frame frame;
@@ -87,6 +95,7 @@ void AvrTwiNode::publish()
     }
 }
 
+// Тяжёлая работа вне ISR: декодирование, приём команды и подготовка статуса.
 void AvrTwiNode::update()
 {
     if (!active_) {
@@ -96,6 +105,7 @@ void AvrTwiNode::update()
     uint8_t packet[FRAME_SIZE];
     bool available;
 
+    // Копируем пакет до освобождения ящика, чтобы ISR не затёр его посередине чтения.
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
         available = pending_;
         if (available) {
@@ -117,6 +127,7 @@ void AvrTwiNode::update()
     publish();
 }
 
+// На 8-битном AVR чтение 16 бит защищаем от изменения счётчика между двумя байтами.
 uint16_t AvrTwiNode::droppedPackets() const
 {
     uint16_t value;
@@ -126,6 +137,7 @@ uint16_t AvrTwiNode::droppedPackets() const
     return value;
 }
 
+// Также атомарно читаем аппаратный счётчик ошибок.
 uint16_t AvrTwiNode::busErrors() const
 {
     uint16_t value;
@@ -135,12 +147,14 @@ uint16_t AvrTwiNode::busErrors() const
     return value;
 }
 
+// Вызывается в ISR после STOP/repeated START: здесь только проверка длины и копия.
 void AvrTwiNode::finishReceive()
 {
     if (!receivingActive_) {
         return;
     }
 
+    // В очереди одно место: если основной цикл ещё не забрал пакет, новый теряется.
     if (receiveSize_ != FRAME_SIZE || pending_) {
         increment(dropped_);
     } else {
@@ -151,6 +165,8 @@ void AvrTwiNode::finishReceive()
     receivingActive_ = false;
 }
 
+// Аппаратура сообщает этап обмена через TW_STATUS; TWDR содержит байт данных.
+// Игровая логика здесь не вызывается, чтобы обработчик оставался коротким.
 void AvrTwiNode::handleInterrupt()
 {
     AvrTwiNode *node = instance_;
@@ -162,12 +178,14 @@ void AvrTwiNode::handleInterrupt()
     switch (TW_STATUS) {
         case TW_SR_SLA_ACK:
         case TW_SR_ARB_LOST_SLA_ACK:
+            // Мастер обратился к нам для записи: начинаем новый входящий пакет.
             node->receiveSize_ = 0;
             node->receivingActive_ = true;
             resume();
             break;
 
         case TW_SR_DATA_ACK:
+            // Аппаратура приняла очередной байт от мастера.
             if (node->receivingActive_ && node->receiveSize_ < FRAME_SIZE) {
                 node->receiving_[node->receiveSize_++] = TWDR;
                 // После 22 байт следующий байт получает NACK.
@@ -198,6 +216,7 @@ void AvrTwiNode::handleInterrupt()
 
         case TW_ST_SLA_ACK:
         case TW_ST_ARB_LOST_SLA_ACK:
+            // Мастер запросил чтение. Фиксируем снимок и сразу выдаём первый байт.
             // Один запрос читает один цельный снимок даже при update() между ISR.
             memcpy(node->transmitting_, node->reply_, FRAME_SIZE);
             node->transmitIndex_ = 1;
@@ -206,6 +225,7 @@ void AvrTwiNode::handleInterrupt()
             break;
 
         case TW_ST_DATA_ACK:
+            // Мастер принял предыдущий байт и просит следующий.
             if (node->transmitIndex_ < FRAME_SIZE) {
                 TWDR = node->transmitting_[node->transmitIndex_++];
                 resume(node->transmitIndex_ < FRAME_SIZE);
@@ -217,11 +237,13 @@ void AvrTwiNode::handleInterrupt()
 
         case TW_ST_DATA_NACK:
         case TW_ST_LAST_DATA:
+            // Мастер закончил чтение, в том числе досрочно.
             node->transmitIndex_ = 0;
             resume();
             break;
 
         case TW_BUS_ERROR:
+            // Прерываем повреждённую транзакцию и возвращаем блок к ожиданию адреса.
             if (node->receivingActive_) {
                 increment(node->dropped_);
             }
@@ -232,6 +254,7 @@ void AvrTwiNode::handleInterrupt()
             break;
 
         case TW_NO_INFO:
+            // Нет нового события аппаратного блока.
             break;
 
         default:
@@ -243,6 +266,7 @@ void AvrTwiNode::handleInterrupt()
 
 } // namespace PuzzleBus
 
+// Настоящая точка входа прерывания AVR: передаём управление активному объекту.
 ISR(TWI_vect)
 {
     PuzzleBus::AvrTwiNode::handleInterrupt();

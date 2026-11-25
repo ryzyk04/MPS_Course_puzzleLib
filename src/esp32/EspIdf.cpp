@@ -4,17 +4,20 @@
 
 namespace PuzzleBus {
 
+// Сохраняем настройки; отдельные устройства зарегистрируем при первом обмене.
 EspIdfTransport::EspIdfTransport(i2c_master_bus_handle_t bus, uint32_t speedHz,
                                int timeoutMs)
     : bus_(bus), speedHz_(speedHz), timeoutMs_(timeoutMs)
 {
 }
 
+// Шина должна ещё существовать, пока освобождаются связанные с ней устройства.
 EspIdfTransport::~EspIdfTransport()
 {
     end();
 }
 
+// Кэш handle позволяет не создавать объект драйвера при каждом опросе.
 i2c_master_dev_handle_t EspIdfTransport::device(uint8_t address)
 {
     if (!bus_ || address < 0x08 || address > 0x77 ||
@@ -22,6 +25,7 @@ i2c_master_dev_handle_t EspIdfTransport::device(uint8_t address)
         return nullptr;
     }
 
+    // Одновременно ищем существующее устройство и свободное место для нового.
     Device *freeSlot = nullptr;
     for (Device &entry : devices_) {
         if (entry.handle && entry.address == address) {
@@ -36,6 +40,7 @@ i2c_master_dev_handle_t EspIdfTransport::device(uint8_t address)
         return nullptr;
     }
 
+    // Эти настройки относятся к одному адресу на уже созданной общей шине.
     i2c_device_config_t config = {};
     config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
     config.device_address = address;
@@ -51,6 +56,7 @@ i2c_master_dev_handle_t EspIdfTransport::device(uint8_t address)
     return handle;
 }
 
+// Синхронная запись: ждём результат не дольше timeoutMs_. Проверка Frame — в ядре.
 bool EspIdfTransport::write(uint8_t address, const uint8_t *data, size_t size)
 {
     if (!data || size != FRAME_SIZE) {
@@ -62,6 +68,7 @@ bool EspIdfTransport::write(uint8_t address, const uint8_t *data, size_t size)
            i2c_master_transmit(handle, data, size, timeoutMs_) == ESP_OK;
 }
 
+// Читаем ровно один пакет; при любой ошибке буфер вызывающего кода не меняем.
 size_t EspIdfTransport::read(uint8_t address, uint8_t *data, size_t capacity)
 {
     if (!data || capacity < FRAME_SIZE) {
@@ -83,6 +90,7 @@ size_t EspIdfTransport::read(uint8_t address, uint8_t *data, size_t capacity)
     return sizeof(packet);
 }
 
+// Пытаемся освободить все устройства, даже если освобождение одного не удалось.
 bool EspIdfTransport::end()
 {
     bool released = true;
@@ -95,6 +103,7 @@ bool EspIdfTransport::end()
         if (i2c_master_bus_rm_device(entry.handle) == ESP_OK) {
             entry = Device();
         } else {
+            // Не теряем handle: повторный end() сможет снова попытаться его удалить.
             released = false;
         }
     }

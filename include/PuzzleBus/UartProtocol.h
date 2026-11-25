@@ -4,21 +4,25 @@
 #include <stddef.h>
 #include <string.h>
 
+// Отдельные помощники текстового UART-протокола; двоичный I²C Frame здесь не используется.
 // Строки до 47 символов. Повреждённая/слишком длинная строка отбрасывается
 // целиком до LF, чтобы её хвост не стал отдельной командой.
 struct UartLineReader {
-    char buffer[48] = {};
-    uint8_t length = 0;
-    bool overflow = false;
+    char buffer[48] = {};   // Текущая строка и место под завершающий нулевой символ.
+    uint8_t length = 0;     // Сколько символов накоплено до перевода строки.
+    bool overflow = false; // Текущую строку нужно отбросить целиком.
 
+    // Передавать по одному принятому символу. По LF вызывает handler(строка).
     template<class Handler>
     void feed(char value, Handler handler)
     {
         if (value == '\r') {
+            // Допускаем окончания CR+LF: CR пропускаем, строку завершит LF.
             return;
         }
         if (value == '\n') {
             if (!overflow && length) {
+                // Завершающий ноль позволяет обработчику читать обычную C-строку.
                 buffer[length] = 0;
                 handler(buffer);
             }
@@ -41,6 +45,7 @@ inline bool uartParseId(const char *line, const char *prefix, Id &id, bool allow
 {
     if (!line || !prefix) { return false; }
 
+    // Например, для строки "ID:123" и префикса "ID:" разбирается число 123.
     const size_t prefixLength = strlen(prefix);
     if (strncmp(line, prefix, prefixLength)) {
         return false;
@@ -51,12 +56,14 @@ inline bool uartParseId(const char *line, const char *prefix, Id &id, bool allow
         return false;
     }
 
+    // Id должен быть беззнаковым целым типом; Id(-1) даёт его максимальное значение.
     Id value = 0;
     for (; *position; ++position) {
         if (*position < '0' || *position > '9') {
             return false;
         }
         const uint8_t digit = uint8_t(*position - '0');
+        // Проверяем переполнение ДО умножения на 10 и добавления очередной цифры.
         if (value > (Id(-1) - digit) / 10) {
             return false;
         }
@@ -70,6 +77,7 @@ inline bool uartParseId(const char *line, const char *prefix, Id &id, bool allow
     return true;
 }
 
+// Разбирает E:GENERATE:<id>:<seed>:<level>. Выходы меняются только при полном успехе.
 inline bool uartParseGeneration(const char *line, uint64_t &id,
                                 uint16_t &seed, uint8_t &level)
 {
@@ -77,6 +85,7 @@ inline bool uartParseGeneration(const char *line, uint64_t &id,
         return false;
     }
 
+    // Работаем с копией: разделители ':' заменяем на нули для разбора отдельных полей.
     char copy[48];
     strcpy(copy, line);
     const char *prefix = "E:GENERATE:";
@@ -114,10 +123,12 @@ inline bool uartParseGeneration(const char *line, uint64_t &id,
 namespace PuzzleBus {
 namespace GatewayUart {
 
-constexpr uint8_t SIMON = 2;
-constexpr uint8_t LABYRINTH = 3;
+constexpr uint8_t SIMON = 2;     // Код Саймона в текстовых событиях шлюза.
+constexpr uint8_t LABYRINTH = 3; // Код Лабиринта в текстовых событиях шлюза.
 
 // G:<module>:<READY|ERROR|SOLVED|ONLINE|OFFLINE>:<round>:<counter>
+// Проверяет поля события и заполняет выходы только при успехе.
+// event должен вмещать минимум 8 символов ("OFFLINE" и завершающий ноль).
 inline bool parseEvent(const char *line, uint8_t &module, char *event,
                        uint64_t &round, uint16_t &counter, const char *prefix = "G:")
 {
@@ -155,6 +166,7 @@ inline bool parseEvent(const char *line, uint8_t &module, char *event,
         !uartParseId(value, "", parsedCounter, true)) {
         return false;
     }
+    // Числа уже проверены; теперь допускаем только известные имена событий.
     if (strcmp(kind, "READY") && strcmp(kind, "ERROR") && strcmp(kind, "SOLVED") &&
         strcmp(kind, "ONLINE") && strcmp(kind, "OFFLINE")) {
         return false;
@@ -170,13 +182,15 @@ inline bool parseEvent(const char *line, uint8_t &module, char *event,
 } // namespace GatewayUart
 } // namespace PuzzleBus
 
-// Works with any sink providing print(const char *), including Arduino Stream.
+// Печатает 64-битный ID десятичными цифрами без выделения динамической памяти.
+// sink — любой объект с print(const char *), например Arduino Stream.
 template<class Sink>
 void uartPrintId(Sink &sink, uint64_t value)
 {
-    char digits[21];
+    char digits[21]; // До 20 цифр uint64_t и завершающий ноль.
     char *end = digits + sizeof(digits);
     *--end = 0;
+    // Заполняем массив с конца; do/while выводит одну цифру даже для значения 0.
     do {
         *--end = char('0' + value % 10);
         value /= 10;
